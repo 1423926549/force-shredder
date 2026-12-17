@@ -1,0 +1,90 @@
+name: Release ForceShredder
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci --registry=https://registry.npmjs.org --no-audit --no-fund
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Build Windows installers
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Verify installer artifacts
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue
+          $msi = Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue
+          if (-not $nsis -and -not $msi) {
+            Write-Error "No installer artifacts generated."
+            exit 1
+          }
+          $nsis | ForEach-Object { Write-Host "NSIS: $($_.FullName)" }
+          $msi | ForEach-Object { Write-Host "MSI: $($_.FullName)" }
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @()
+          $assets += Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | ForEach-Object { $_.FullName }
+          $assets += Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" | ForEach-Object { $_.FullName }
+
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes = @(
+            '**极速强删（ForceShredder）** 是一款专为 Windows 设计的顽固文件与文件夹强制删除桌面工具。'
+            ''
+            '### 主要功能'
+            '- **拖拽即用 + 按需 UAC 提权**：主界面以普通权限运行，解决资源管理器拖拽限制；遇到受限目录时自动通过单次 UAC 提权完成清理。'
+            '- **NTFS 所有权与权限修复**：自动夺取文件/目录所有权并重置受保护 DACL（清除 `DENY` 拒绝访问规则），同时清理只读、系统与隐藏属性。'
+            '- **占用进程检测与一键解锁**：集成 Windows Restart Manager 扫描占用进程，支持一键结束非核心占用进程（保护系统关键进程）。'
+            '- **超长路径与安全防护**：全程使用 `\\?\` 扩展路径，删除符号链接/目录联接时仅移除链接本身；支持系统关键目录防误删保护与重启后删除兜底。'
+            ''
+            '### 安装包说明'
+            '- `*-setup.exe`：NSIS 当前用户安装版（兼容 DevStore 一键安装）'
+            '- `*.msi`：Windows Installer 安装包'
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($notesPath, $notes, [System.Text.UTF8Encoding]::new($false))
+
+          $exists = $true
+          gh release view $tag --repo $env:GITHUB_REPOSITORY | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+            gh release edit $tag --title "极速强删" --notes-file $notesPath --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag @assets --title "极速强删" --notes-file $notesPath --repo $env:GITHUB_REPOSITORY
+          }
